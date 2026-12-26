@@ -1,0 +1,451 @@
+﻿# FinMark | Predicting repeat purchases
+Can we anticipate which known companies will make a recorded purchase in the next **14 days**? This short horizon supports fortnightly outreach. Each observation uses the previous 180 days, giving several opportunities to observe infrequent buyers. Confirm the horizon with sales before deployment.
+
+Run from the folder containing the three CSVs with pandas, NumPy, matplotlib, IPython, matplotlib-inline and scikit-learn. Outputs are written to `output/`. Source files are unchanged.
+
+### Business problem and decision
+FinMark's manual forecasting, reporting and customer segmentation delay decisions as transaction volume grows. The immediate decision is whether sales can prioritize existing accounts more effectively than assuming a common purchase probability. The analysis also describes demand and customer segments. It does not forecast revenue, score new customers or measure whether outreach causes purchases.
+
+| User | Decision and requirement | Acceptance check |
+|---|---|---|
+| Sales | Prioritize a limited call list every two weeks | Check ranking and purchase rate in the top fifth against all accounts |
+| Marketing | Identify active, high-value and lapsing accounts | Reproducible segments with explicit rules and counts |
+| Managers | Review demand and decide whether to pilot targeting | Separate recorded from estimated value and quantify model uncertainty |
+| Analysts | Refresh results without manual edits | Reconcile every row, validate joins, export complete features and repeat from a fresh kernel |
+
+These are proposed requirements. Confirm capacity, costs and cadence with users. The top fifth illustrates a capacity limit. Restrict access to the audit files containing names, addresses and profit. The extract ends in October 2024 and provides neither campaign exposure nor contact costs. Refresh it before any live use. For larger volumes, store daily company aggregates and update rolling windows incrementally.
+
+### Options and trade-offs
+| Decision | Alternative and consequence | Approach used |
+|---|---|---|
+| Workflow | Spreadsheets are familiar but manual joins are hard to audit | Scripted pandas transformations with independent SQLite checks, requiring a maintained Python environment |
+| Target | A monthly label covers more purchases but delays feedback and can saturate | Two weeks for a proposed outreach cycle, with shorter and longer windows checked on training dates |
+| Missing company | Assigning the most common company inflates its activity | Quarantine unknown owners, accepting possible missed purchases |
+| Value | Median filling suppresses variation, complete cases lose orders | Use catalog estimates with flags and measure their effect |
+| Extremes | Capping limits influence but can hide real large accounts | Retain positive totals and inspect IQR flags |
+| Segments | Clustering can reveal groups but is sensitive to scaling | Transparent recency, frequency and monetary rules with cohort-relative thresholds |
+| Evaluation | Random splits mix past and future histories | Expanding time windows followed by one later test period |
+@@
+## 1 · Inspect the sources
+The three supplied extracts are the only available inputs. The ledger provides dated events, the directory supplies geography and the catalog provides a price cross-check. Their agreement supports internal consistency. External accuracy, currency and price history remain unverified.
+
+| Source fields | Intended type and use |
+|---|---|
+| Company_ID, Product_ID, Transaction_ID | Nullable integer keys for joins and tracing |
+| Company_Name, Address, Product_Name | Text for audit and city extraction |
+| Company_Profit | Numeric, excluded because the measurement date is unknown |
+| Product_Price | Catalog currency text parsed to list_price, transaction number retained as quoted_price |
+| Transaction_Date, Quantity, Total_Cost | Event date, reported integer units and numeric order total |
+| Unnamed: 0 | Redundant export index |
+
+Company_ID connects sales to customers and Product_ID connects sales to the catalog. Transaction_ID identifies a sale when present. Product_Price appears twice with different meanings and must stay out of the join keys.
+@@
+from pathlib import Path
+import pandas as pd
+import numpy as np
+import matplotlib.pyplot as plt
+from IPython.display import display
+%matplotlib inline
+out = Path('output')
+out.mkdir(exist_ok=True)
+raw = {k:pd.read_csv(k+'_data.csv') for k in ['customers','products','transactions']}
+for name,d in raw.items():
+    print(name, d.shape, list(d.columns))
+    display(d.head(3), pd.DataFrame({'type':d.dtypes,'missing':d.isna().sum(),
+            'missing %':100*d.isna().mean(),'distinct':d.nunique()}), d.describe(include='all').T)
+    key = d.columns[1 if name=='transactions' else 0]
+    print('Exact duplicates',d.duplicated().sum(), 'Repeated nonempty keys',d[key].dropna().duplicated().sum())
+c,p,t = [d.drop_duplicates().copy() for d in raw.values()]
+@@
+## 2 · Validate identities and formats
+Drop exact copies only. Equal baskets can represent separate purchases. Preserve source row numbers for auditing missing transaction IDs. The exported index is redundant. Verify the company name suffix against every known ID before recovering missing keys. Catalog order alone is weak evidence, so also check sales totals for the two candidate product IDs.
+@@
+for d in [c,p,t]:
+    for col in d.filter(regex='_ID$'):
+        d[col]=pd.to_numeric(d[col]).astype('Int64')
+t['source_row']=t.index+2
+both=t.dropna(subset=['Unnamed: 0','Transaction_ID'])
+print('Index + 1 agrees with ID:',(both['Unnamed: 0']+1==both.Transaction_ID).mean())
+t=t.drop(columns='Unnamed: 0').rename(columns={'Product_Price':'quoted_price'})
+assert t.Transaction_ID.dropna().is_unique
+c.Company_Name=c.Company_Name.str.split().str.join(' ')
+suffix=c.Company_Name.str.extract(r'(\d+)$')[0].astype('Int64')
+assert suffix.is_unique and suffix.notna().all() and c.Company_ID.eq(suffix).all()
+c['company_id_inferred']=c.Company_ID.isna()
+c.Company_ID=c.Company_ID.fillna(suffix)
+# Normalize punctuation, spacing and common abbreviations for the audit files.
+c.Address=(c.Address.str.strip().str.rstrip('!').str.title()
+           .str.replace(r'\s+', ' ', regex=True)
+           .str.replace('Brgy.', 'Barangay', regex=False)
+           .str.replace(r'\bAve\b', 'Avenue', regex=True)
+           .str.replace('Edsa','EDSA').str.replace('Slex','SLEX'))
+c['city']=c.Address.str.split(',').str[-2].str.strip().fillna('Unknown')
+print(c.city.value_counts())
+p.Product_Name=p.Product_Name.str.strip()
+p['list_price']=pd.to_numeric(p.pop('Product_Price').str.replace(r'^[?]|,','',regex=True))
+candidate=pd.Series(range(1,len(p)+1),index=p.index,dtype='Int64')
+assert p.Product_ID.eq(candidate).all()
+p['product_id_inferred']=p.Product_ID.isna()
+for i in p.index[p.product_id_inferred]:
+    ratios=t.loc[t.Product_ID.eq(candidate[i]),'Total_Cost'].dropna()/p.at[i,'list_price']
+    print('Candidate',candidate[i],len(ratios),'totals, integer multiple share',np.isclose(ratios,ratios.round()).mean())
+    assert len(ratios)>30 and np.isclose(ratios,ratios.round()).mean()>.95
+p.Product_ID=p.Product_ID.fillna(candidate)
+assert c.Company_ID.is_unique and p.Product_ID.is_unique
+@@
+### Dates
+Slash dates beginning with two digits use month first. Hyphen dates use day first. The counts below test these choices using values over 12. Keep invalid dates out of time windows.
+@@
+s=t.Transaction_Date
+for sep in ['/','-']:
+    parts=s.str.extract(r'^(\d{2})'+sep+r'(\d{2})'+sep).astype(float)
+    print(sep,'first and second components over 12:',parts.gt(12).sum().tolist())
+dates=pd.Series(pd.NaT,index=t.index,dtype='datetime64[ns]')
+for fmt in ['%Y/%m/%d','%B %d, %Y','%m/%d/%Y','%d-%m-%Y']:
+    dates=dates.fillna(pd.to_datetime(s,format=fmt,errors='coerce'))
+t.Transaction_Date=dates
+print(dates.min(),dates.max(),'unparsed',dates.isna().sum())
+for dim,key in [(c,'Company_ID'),(p,'Product_ID')]:
+    assert t[key].dropna().isin(dim[key]).all()
+sales=t.merge(c,on='Company_ID',how='left',validate='m:1').merge(p,on='Product_ID',how='left',validate='m:1')
+assert len(sales)==len(t)
+@@
+## 3 · Check amounts and unusual values
+Use the interquartile range to flag extremes for review. Expensive multi-unit orders can be genuine. Compare totals with catalog multiples before choosing which measure to trust. Currency is unspecified because the catalog prefix is corrupted.
+@@
+for col in ['Quantity','Total_Cost','quoted_price','Company_Profit']:
+    x=(c if col=='Company_Profit' else sales)[col].dropna()
+    a,b=x.quantile([.25,.75])
+    print(col,'outside 1.5 IQR fences:',(~x.between(a-1.5*(b-a),b+1.5*(b-a))).sum(),'nonpositive:',x.le(0).sum())
+ratio=sales.Total_Cost/sales.list_price
+valid=ratio.gt(0)&np.isclose(ratio,ratio.round())
+print('Integer multiples among comparable totals:',valid[ratio.notna()].mean())
+print('Quantity disagreement:',(ratio.round()-sales.Quantity).dropna().ne(0).mean())
+fig,ax=plt.subplots(1,3,figsize=(12,3))
+sales.Total_Cost.div(1e6).plot.hist(ax=ax[0],bins=25,title='Order value (millions)')
+(sales.quoted_price/sales.list_price).plot.hist(ax=ax[1],bins=25,title='Quoted / catalog price')
+(ratio.round()-sales.Quantity).plot.hist(ax=ax[2],title='Implied minus reported units')
+plt.tight_layout()
+plt.show()
+@@
+### Retain evidence of uncertainty
+Use positive recorded totals first. Derive units where the total is an exact catalog multiple. Otherwise keep positive whole quantities. Estimate absent totals only when both units and catalog price are available. Keep flags because quantities are noisy. Leave unresolved amounts missing and track coverage. A missing product still permits counting a purchase. A missing company prevents attribution, so set these rows aside. Profit lacks an observation date and is excluded from historical predictors along with names, addresses and identifiers.
+@@
+sales['units']=sales.Quantity.where(sales.Quantity.gt(0)&sales.Quantity.mod(1).eq(0))
+sales['units_from_total']=valid
+sales.loc[valid,'units']=ratio[valid].round()
+sales['amount']=sales.Total_Cost.where(sales.Total_Cost.gt(0))
+estimate=sales.units*sales.list_price
+sales['estimated']=sales.amount.isna()&estimate.notna()
+sales.amount=sales.amount.fillna(estimate)
+keep=sales.Company_ID.notna()&sales.Transaction_Date.notna()
+sales[['units','Quantity']]=sales[['units','Quantity']].astype('Int64')
+unassigned=sales.loc[~keep].copy()
+df=sales.loc[keep].sort_values('Transaction_Date').copy()
+print('Assigned',len(df),'excluded',(~keep).sum(),'estimated',df.estimated.sum(),'unknown amounts',df.amount.isna().sum())
+@@
+### Reconcile the cleaned sales
+Check that every retained source row appears once and that joins preserved the original transaction fields. Blank audit fields retain uncertainty. A missing transaction ID is traceable through the source row. Keep the original reported quantity for comparison with cleaned units.
+@@
+assert dates.notna().all()
+combined=pd.concat([df,unassigned]).set_index('source_row').sort_index()
+source=raw['transactions'].loc[t.index].copy()
+source.index=source.index+2
+assert combined.index.is_unique and combined.index.equals(source.index)
+for key in ['Company_ID','Product_ID','Transaction_ID','Quantity','Total_Cost']:
+    pd.testing.assert_series_equal(combined[key],source[key],check_dtype=False,check_names=False)
+assert df.Company_ID.notna().all() and unassigned.Company_ID.isna().all()
+assert df[['Company_Name','city']].notna().all().all()
+assert sales.list_price.isna().equals(sales.Product_ID.isna())
+assert sales.amount.dropna().gt(0).all() and sales.units.dropna().gt(0).all()
+recorded=sales.Total_Cost.gt(0)
+assert sales.loc[recorded,'amount'].equals(sales.loc[recorded,'Total_Cost'])
+assert sales.estimated.equals(~recorded & sales.amount.notna())
+check=sales.estimated | sales.units_from_total
+np.testing.assert_allclose(sales.amount[check], (sales.units*sales.list_price)[check].astype(float))
+print(f'{len(combined):,} unique source rows reconciled')
+display(pd.DataFrame({'Assigned blanks':df.isna().sum(), 'Excluded blanks':unassigned.isna().sum()}))
+@@
+## 4 · Explore buying behavior
+Compare order volume over time with purchase frequency and spending by company. Edge months may be incomplete. Full-period summaries are descriptive only.
+@@
+fig,ax=plt.subplots(1,2,figsize=(11,3.5))
+monthly=df.set_index('Transaction_Date').resample('MS').size()
+ax[0].plot(monthly.index,monthly,color='teal')
+ax[0].tick_params(axis='x',rotation=35)
+ax[0].set_title('Assigned orders per month')
+buyers=df.groupby('Company_ID').agg(orders=('amount','size'),spend=('amount','sum'))
+ax[1].scatter(buyers.orders,buyers.spend/1e6,alpha=.65)
+ax[1].set(xlabel='Orders per company',ylabel='Known or estimated spend (millions)')
+plt.tight_layout()
+plt.show()
+print('Monthly range',monthly.min(),monthly.max(),'order count vs spend correlation',buyers.corr().iloc[0,1])
+@@
+### Demand, coverage and sensitivity
+Use complete interior months to reduce edge effects. A three-month mean smooths fluctuations. Product and city totals describe assigned purchases only. Compare estimates with recorded amounts before using the results for planning.
+@@
+audit=df.assign(recorded=df.Total_Cost.fillna(0), missing_product=df.Product_ID.isna())
+by_month=audit.set_index('Transaction_Date').resample('MS').agg(
+    orders=('source_row','size'), recorded=('recorded','sum'), combined=('amount','sum')).iloc[1:-1]
+products=audit.groupby('Product_Name').agg(orders=('source_row','size'), recorded=('recorded','sum'))
+places=audit.groupby('city').agg(accounts=('Company_ID','nunique'), recorded=('recorded','sum'))
+places['per_account']=places.recorded/places.accounts
+fig,ax=plt.subplots(1,2,figsize=(12,4),layout='constrained')
+trend=by_month[['recorded','combined']].div(1e6)
+trend['recorded, 3-month mean']=trend.recorded.rolling(3).mean()
+trend.plot(ax=ax[0],title='Monthly assigned value',ylabel='Millions',xlabel='')
+products.nlargest(8,'orders').orders.sort_values().plot.barh(ax=ax[1],color='teal',title='Most ordered products',ylabel='')
+plt.show()
+display(places.sort_values('per_account',ascending=False).round(0))
+print('Peak interior month',by_month.recorded.idxmax().date(),'leading product',products.orders.idxmax(),
+      'orders',products.orders.max(),'unknown products',audit.missing_product.sum())
+print('Recorded value',audit.recorded.sum(),'estimated addition',audit.amount.sum()-audit.recorded.sum(),
+      'increase (%)',round(100*(audit.amount.sum()/audit.recorded.sum()-1),2))
+print('Unassigned recorded value',unassigned.Total_Cost.sum())
+display(pd.DataFrame({'reported quantity':df.Quantity.where(df.Quantity>0),
+                      'clean units':df.units,'recorded total':df.Total_Cost,
+                      'usable amount':df.amount}).isna().sum().to_frame('Missing or unusable'))
+@@
+## 5 · Build company snapshots
+At midnight on each cutoff, look back 180 days, excluding the cutoff. Include companies with at least one earlier purchase. Recency measures time since the last purchase, frequency measures activity and spending reflects value. Recent orders capture momentum. Product breadth measures variety. Count distinct shopping days to distinguish repeat visits from several same-day orders.
+
+Use zero for empty sums and means with a coverage count to distinguish unknown spend. Encode standardized city as binary indicators assuming location is stable and the customer directory is available. Use only purchases from the cutoff through day 13 for the label. Missing company IDs can cause false negatives.
+@@
+day=pd.Timedelta(days=1)
+cities=pd.get_dummies(c.set_index('Company_ID').city,prefix='city',dtype=int)
+def snapshot(at):
+    past=df[df.Transaction_Date<at]
+    last=past.groupby('Company_ID').Transaction_Date.max()
+    w=past[past.Transaction_Date>=at-180*day]
+    g=w.groupby('Company_ID')
+    x=((at-last).dt.days.rename('days_since_purchase').to_frame())
+    x['orders_180d']=g.size()
+    x['active_days_180d']=g.Transaction_Date.nunique()
+    x['orders_30d']=w[w.Transaction_Date>=at-30*day].groupby('Company_ID').size()
+    x['products_180d']=g.Product_ID.nunique()
+    x['units_known_180d']=g.units.sum()
+    x['priced_orders_180d']=g.amount.count()
+    x['estimated_orders_180d']=g.estimated.sum()
+    x['spend_180d']=g.amount.sum()
+    x['mean_order_180d']=g.amount.mean()
+    x=x.fillna(0).join(cities)
+    future=df[df.Transaction_Date.between(at,at+14*day,inclusive='left')]
+    x['purchase_next_14d']=x.index.isin(future.Company_ID).astype(int)
+    x.insert(0,'cutoff',at)
+    return x.reset_index()
+# Day 13 is the final included day in each 14-day label.
+cuts=pd.date_range(dates.min()+180*day,dates.max()-13*day,freq='14D')
+data=pd.concat([snapshot(at) for at in cuts],ignore_index=True)
+counts=data.filter(regex='^(orders_|active_days_|products_|units_known_|priced_orders_|estimated_orders_)').columns
+data[counts]=data[counts].astype('int64')
+data[cities.columns]=data[cities.columns].astype('int64')
+data['split']=np.where(data.cutoff<cuts[int(.8*len(cuts))],'train','test')
+features=data.drop(columns=['Company_ID','cutoff','split','purchase_next_14d'])
+assert np.isfinite(features.to_numpy(dtype=float)).all()
+assert not data.duplicated(['Company_ID','cutoff']).any()
+assert cuts[-1]+13*day<=dates.max()
+print(data.shape,len(features.columns),'predictors')
+display(data.head(),data.groupby('split').agg(first=('cutoff','min'),last=('cutoff','max'),rows=('Company_ID','size'),purchase_rate=('purchase_next_14d','mean')))
+@@
+## 6 · Check the training signal
+Reserve the last fifth of cutoff dates for evaluation. Never shuffle repeated company snapshots. Use the columns in `features` as inputs. Compare any later model with a constant training purchase rate on the held-out dates.
+@@
+train=data[data.split=='train']
+rates=train.groupby(pd.cut(train.orders_30d,[-1,0,1,2,3,100],labels=['0','1','2','3','4+']),observed=True).purchase_next_14d.agg(['size','mean'])
+print(rates)
+rates['mean'].plot.bar(ylim=(0,1),rot=0,color='teal',xlabel='Orders in prior 30 days',ylabel='Next 14 days purchase rate',title='Training snapshots')
+plt.show()
+
+@@
+### Review feature relevance
+Check training data only for constant columns, redundant measures and weak individual signals. Correlation with a binary outcome describes a linear association. It cannot establish whether a feature improves future predictions.
+@@
+inputs=train[features.columns]
+association=inputs.corrwith(train.purchase_next_14d)
+display(pd.DataFrame({'Distinct values':inputs.nunique(),
+                      'Training correlation':association}).sort_values('Training correlation',key=abs,ascending=False))
+cor=inputs.corr().abs()
+pairs=cor.where(np.triu(np.ones(cor.shape),1).astype(bool)).stack()
+display(pairs[pairs>.9].rename('Absolute correlation').to_frame())
+@@
+## 7 · Independently verify all snapshots
+Use a separate SQL calculation over the full history of each company. Generate eligible company and date pairs independently, then compare every count, amount, recency and future label. Check the encoded city against the original address. The last training label must end before testing starts.
+@@
+import sqlite3
+from contextlib import closing
+
+assert train.cutoff.max()+14*day <= data.loc[data.split=='test','cutoff'].min()
+assert data.purchase_next_14d.isin([0,1]).all()
+assert data[cities.columns].isin([0,1]).all().all()
+assert data[cities.columns].sum(axis=1).eq(1).all()
+original_city=raw['customers'].Address.str.split(',').str[-2].str.strip().str.title()
+city_lookup=dict(zip(suffix,'city_'+original_city))
+assert data[cities.columns].idxmax(axis=1).eq(data.Company_ID.map(city_lookup)).all()
+
+events=df[['Company_ID','Transaction_Date','Product_ID','units','amount','estimated']].copy()
+events['d']=(events.pop('Transaction_Date')-dates.min()).dt.days
+with closing(sqlite3.connect(':memory:')) as db:
+    events.to_sql('events',db,index=False)
+    pd.DataFrame({'k':range(180,(dates.max()-dates.min()).days-12,14)}).to_sql('points',db,index=False)
+    reference=pd.read_sql_query("""
+        SELECT Company_ID, k,
+            k-max(d) FILTER (WHERE d<k) AS days_since_purchase,
+            count(*) FILTER (WHERE d BETWEEN k-180 AND k-1) AS orders_180d,
+            count(DISTINCT d) FILTER (WHERE d BETWEEN k-180 AND k-1) AS active_days_180d,
+            count(*) FILTER (WHERE d BETWEEN k-30 AND k-1) AS orders_30d,
+            count(DISTINCT Product_ID) FILTER (WHERE d BETWEEN k-180 AND k-1) AS products_180d,
+            total(units) FILTER (WHERE d BETWEEN k-180 AND k-1) AS units_known_180d,
+            count(amount) FILTER (WHERE d BETWEEN k-180 AND k-1) AS priced_orders_180d,
+            total(estimated) FILTER (WHERE d BETWEEN k-180 AND k-1) AS estimated_orders_180d,
+            total(amount) FILTER (WHERE d BETWEEN k-180 AND k-1) AS spend_180d,
+            coalesce(avg(amount) FILTER (WHERE d BETWEEN k-180 AND k-1),0) AS mean_order_180d,
+            max(d BETWEEN k AND k+13) AS purchase_next_14d
+        FROM events CROSS JOIN points
+        GROUP BY k, Company_ID HAVING min(d)<k ORDER BY k, Company_ID
+    """,db)
+actual=data.assign(k=(data.cutoff-dates.min()).dt.days).sort_values(['k','Company_ID'])
+pd.testing.assert_frame_equal(actual[reference.columns].reset_index(drop=True),reference,
+                              check_dtype=False,check_exact=False,rtol=0,atol=1e-7)
+print(f'Passed: {len(data):,} snapshots, {len(features.columns)} predictors and all labels.')
+@@
+### Export and reopen the CSVs
+Use UTF-8, ISO dates and whole numbers for IDs and counts. Reopen each file and compare values, including missing fields, to detect formatting or precision issues.
+@@
+for filename,frame in [('sales_audit',df),('unassigned',unassigned),('purchase_features',data)]:
+    path=out/(filename+'.csv')
+    frame.to_csv(path,index=False,encoding='utf-8',date_format='%Y-%m-%d')
+    loaded=pd.read_csv(path,parse_dates=['cutoff' if filename=='purchase_features' else 'Transaction_Date'])
+    pd.testing.assert_frame_equal(frame.reset_index(drop=True).convert_dtypes(),loaded.convert_dtypes(),check_dtype=False,
+                                  check_exact=False,rtol=0,atol=1e-7)
+    print(filename,loaded.shape,'verified')
+@@
+## 8 · Segmentation and timing
+Use the last training snapshot for a historical planning example. Classify accounts above the training snapshot's 75th percentile of inactivity as less recent. Among the rest, use median frequency and spending to distinguish frequent high-value and regular accounts. These comparative groups support review, not a claim of churn. Recompute with current data for live decisions.
+@@
+rfm=train.loc[train.cutoff.eq(train.cutoff.max()),
+              ['Company_ID','cutoff','days_since_purchase','orders_180d','spend_180d']].copy()
+r,f,m=rfm.days_since_purchase,rfm.orders_180d,rfm.spend_180d
+print('Recency, frequency and spend thresholds',r.quantile(.75),f.median(),m.median())
+rfm['segment']=np.select([r>r.quantile(.75),(f>=f.median())&(m>=m.median()),f>=f.median()],
+                         ['Less recent','Frequent high value','Regular'],default='Occasional')
+display(rfm.groupby('segment').agg(accounts=('Company_ID','size'),median_days=('days_since_purchase','median'),
+                                   median_orders=('orders_180d','median'),median_value=('spend_180d','median')))
+print(rfm.segment.value_counts().to_dict())
+rfm.to_csv(out/'segments.csv',index=False)
+@@
+### Check the proposed outreach interval
+Compare label prevalence at common training cutoffs. Each window must finish before the test period. Longer windows overlap, so these are descriptive rates. A high positive rate leaves fewer negatives for learning.
+@@
+target='purchase_next_14d'
+test=data[data.split=='test'].copy()
+boundary=test.cutoff.min()
+eligible=train[train.cutoff+30*day<=boundary]
+for horizon in [7,14,30]:
+    flags=[]
+    for at,group in eligible.groupby('cutoff'):
+        buyers=df.loc[(df.Transaction_Date>=at)&(df.Transaction_Date<at+horizon*day),'Company_ID']
+        flags.extend(group.Company_ID.isin(buyers))
+    print(horizon,'days',len(flags),'observations',round(np.mean(flags),4))
+@@
+## 9 · Compare purchase probability models
+The baseline assigns the training purchase rate to everyone. Regularized logistic regression tests smooth effects using either a compact behavioral set or all predictors. A shallow decision tree allows simple thresholds. A random forest averages trees to capture interactions at the cost of interpretability. Fixed depth or leaf limits reduce overfitting. Fit preprocessing inside each fold.
+
+Select by mean **Brier score** (mean squared probability error, lower is better) across three expanding validation periods. Include the baseline in selection. Evaluate the best learned challenger even if the baseline wins. ROC AUC checks ranking (0.5 is chance). Average precision should exceed the purchase rate for useful prioritization. A fixed 0.5 threshold illustrates classification under equal costs.
+@@
+from sklearn.base import clone
+from sklearn.dummy import DummyClassifier
+from sklearn.linear_model import LogisticRegression
+from sklearn.tree import DecisionTreeClassifier
+from sklearn.ensemble import RandomForestClassifier
+from sklearn.pipeline import make_pipeline
+from sklearn.preprocessing import StandardScaler
+from sklearn.metrics import (brier_score_loss, roc_auc_score, average_precision_score,
+                             accuracy_score, precision_score, recall_score, f1_score, confusion_matrix)
+
+compact=['days_since_purchase','orders_30d','orders_180d','products_180d','mean_order_180d']
+full=list(features.columns)
+linear=make_pipeline(StandardScaler(),LogisticRegression(max_iter=1000))
+models={'Baseline':(DummyClassifier(strategy='prior'),compact),
+        'Logistic compact':(linear,compact),'Logistic full':(linear,full),
+        'Tree':(DecisionTreeClassifier(max_depth=3,min_samples_leaf=100,random_state=42),full),
+        'Forest':(RandomForestClassifier(n_estimators=120,min_samples_leaf=60,random_state=42),full)}
+
+def predict(name,history,future):
+    estimator,cols=models[name]
+    assert history.cutoff.max()+14*day<=future.cutoff.min()
+    fitted=clone(estimator).fit(history[cols],history[target])
+    return fitted.predict_proba(future[cols])[:,1]
+
+def scores(y,p):
+    label=p>=.5
+    return dict(brier=brier_score_loss(y,p),auc=roc_auc_score(y,p),
+                average_precision=average_precision_score(y,p),accuracy=accuracy_score(y,label),
+                precision=precision_score(y,label,zero_division=0),recall=recall_score(y,label,zero_division=0),
+                f1=f1_score(y,label,zero_division=0))
+
+periods=np.array_split(train.cutoff.unique(),5)
+rows=[]
+for fold,window in enumerate(periods[2:],1):
+    history=train[train.cutoff<window[0]]
+    validation=train[train.cutoff.isin(window)]
+    for name in models:
+        rows.append(dict(model=name,fold=fold,start=validation.cutoff.min(),end=validation.cutoff.max(),
+                         **scores(validation[target],predict(name,history,validation))))
+cv=pd.DataFrame(rows)
+cv.to_csv(out/'validation.csv',index=False)
+summary=cv.groupby('model',sort=False)[['brier','auc','average_precision']].mean().sort_values('brier')
+display(cv.pivot(index='model',columns='fold',values='brier'),summary)
+challenger=summary.drop(index='Baseline').index[0]
+print(summary.round(5).to_string())
+@@
+### Later dates and uncertainty
+Freeze the comparison before scoring the test period. For each cutoff, take the highest-scoring fifth of companies, breaking ties randomly with a fixed seed. Compare their purchase rate with the overall rate. Resample entire company histories together 2,000 times to keep repeated observations paired. The percentile interval for challenger minus baseline Brier score reflects variation across companies conditional on these dates. It does not cover future market shifts or shared time shocks.
+@@
+results=test[['Company_ID','cutoff',target]].copy()
+report={}
+for name in ['Baseline',challenger]:
+    results[name]=predict(name,train,test)
+    report[name]=scores(test[target],results[name])
+metrics=pd.DataFrame(report).T
+metrics.to_csv(out/'test_metrics.csv',index_label='model')
+print('Test',test.cutoff.min().date(),test.cutoff.max().date(),'rate',test[target].mean())
+print(metrics.round(5).to_string())
+print('Challenger confusion matrix, actual rows and predicted columns [0,1]')
+print(confusion_matrix(test[target],results[challenger]>=.5))
+randomized=results.sample(frac=1,random_state=42)
+rank=randomized.groupby('cutoff')[challenger].rank(method='first',ascending=False,pct=True)
+results['top_fifth']=rank.reindex(results.index)<=.2
+top=results.loc[results.top_fifth,target].mean()
+print('Top fifth purchase rate',round(top,4),'lift',round(top/results[target].mean(),4))
+delta=(results[challenger]-results[target])**2-(results.Baseline-results[target])**2
+blocks=delta.groupby(results.Company_ID).agg(['sum','size']).to_numpy()
+draws=np.random.default_rng(42).choice(len(blocks),(2000,len(blocks)))
+totals=blocks[draws].sum(axis=1)
+lo,hi=np.quantile(totals[:,0]/totals[:,1],[.025,.975])
+print('Brier difference and 95% interval',np.round([delta.mean(),lo,hi],6))
+assert results.notna().all().all() and results[challenger].between(0,1).all()
+results.to_csv(out/'test_predictions.csv',index=False)
+fig,ax=plt.subplots(1,2,figsize=(11,3.5),layout='constrained')
+cv.pivot(index='fold',columns='model',values='brier').plot(marker='o',ax=ax[0],xticks=[1,2,3],title='Validation error by period')
+ax[0].set_ylabel('Brier score (lower is better)')
+results.groupby('cutoff')[[target,challenger,'Baseline']].mean().plot(ax=ax[1],title='Observed and predicted purchase rates')
+ax[1].set_ylabel('Share of companies')
+plt.show()
+@@
+## 10 · Recommendation and limits
+**Use the workflow for reporting. Do not use these scores to prioritize calls.** The historical rate won all-model comparison on mean validation Brier score. On 1,900 later observations, compact logistic regression scored 0.24443 against 0.24368 for the baseline. Its estimated excess error was 0.00074 (company bootstrap 95% interval 0.00010 to 0.00139). The difference is small and favors the simpler approach.
+
+At 0.5 both strategies predicted a purchase for every account. The 57.95% accuracy and perfect recall conceal 799 false positives. Ranking failed too. AUC was 0.483 and the highest-ranked fifth purchased at 56.05% versus 57.95% overall. A higher threshold alone cannot repair poor ranking. The dates were reserved for model comparison, although earlier descriptive analysis and cleaning reviewed the full extract. Seek fresh prospective confirmation before deployment.
+
+### Decisions for FinMark
+* **Sales planning.** January 2021 led complete interior months by recorded value. A single peak does not establish seasonality. Keep recorded totals separate because estimates add 8.49% to assigned value. Reconcile the 1.303 billion in unassigned recorded value before allocating sales to accounts.
+* **Product and territory review.** RevenueVue Dashboard led identified products with 450 assigned orders. Resolve 907 missing product IDs before committing inventory or promotion budgets. Pasig led total value with 17 accounts, while Manila led value per account with only nine. Evaluate account mix before shifting resources.
+* **Marketing.** On January 16, 2024, 38 accounts met the frequent high-value rule and 23 were less recent. Review service needs and investigate inactivity without treating these labels as churn. On common training dates, positive rates rose from 34.7% at seven days to 57.9% at fourteen and 84.4% at thirty. Fourteen days offers both classes substantial representation and matches the proposed cycle.
+* **Next experiment.** Collect dated quotes, renewal dates and prior campaign responses as available at each cutoff. Repeat validation on newer dates. Require improvement over baseline in both probability error and top-fifth lift before a pilot. Randomize outreach within eligible accounts and compare incremental margin after contact cost before scaling.
+
+### Data constraints
+* All 20 predictors vary, but each has an absolute training correlation below 0.02 with the label. Orders, active days and priced orders have pairwise correlations above 0.97. Keep them for descriptive analysis and coverage checks. During model development, compare a smaller feature set with the full set using chronological validation within training data. Avoid interpreting these associations as evidence of predictive accuracy.
+* All 10,000 dates parsed. No exact duplicates or repeated populated IDs appeared. The 1,000 purchases missing company IDs cannot be assigned reliably. Restoring those links is the highest priority for improving label quality.
+* Every comparable recorded total was an integer multiple of list price, yet 66.3% of comparable quantities disagreed. This supports preferring totals for this extract. The 96 unusually high totals remain because size alone does not establish error. Of 9,000 assigned orders, 713 use estimated amounts and 207 have no usable amount. Recheck the pricing assumption if discounts are introduced.
+* Company order count and spending were strongly correlated (0.86). Recent order count alone separated future buyers poorly. Training purchase rates ranged from 56.1% to 58.9% with no steady increase. Test combined features against the baseline before relying on them for targeting.
+* The inferred catalog IDs depend on row order and price checks. Shared prices can fit multiple products. Confirm the mappings with FinMark before production.
